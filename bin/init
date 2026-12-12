@@ -1,0 +1,359 @@
+#!/usr/bin/env bash
+#
+# rasa.core bin/init — the reference Element installer (canon SA-036 SC-006).
+#
+# Usage:
+#   bin/init [target-dir]        (default: the current directory)
+#
+# Reads this Element's rasa.json and applies element.files[] + seed.files[] by
+# their declared policies (ELEMENT_CONTRACT §7). It holds NO hardcoded file
+# list. Generic: copy it byte-for-byte into any Element.
+#
+# What it writes into the target (SA-036):
+#   .claude/<to>                    element.files[] per policy
+#   .agents/skills/<…>              mirror of every entry under .claude/skills/ (SC-005)
+#   .rasa/rasa.lock.json            upserts THIS Element's elements[] entry (SC-003)
+#   .rasa/kit/<folder>/             pinned upstream clone for /sync + /promote (gitignored)
+#   .rasa/identity/<name>.md        this Element's identity, regenerated every install (SC-004)
+#
+# Legacy paths written by pre-SA-036 installers are migrated, never lost:
+#   .claude/rasa.lock.json          folded into .rasa/rasa.lock.json, then removed
+#   .claude/rasa-identity.md        removed (regenerated per Element under .rasa/identity/)
+#   .claude/rasa-deployment.md      moved to .rasa/deployment.md (kept if both exist)
+#   kit/<folder>/                   moved to .rasa/kit/<folder>/ (only this Element's own clone)
+
+set -euo pipefail
+
+ELEMENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TARGET="${1:-$(pwd)}"
+TARGET="$(cd "$TARGET" && pwd)"
+
+exec python3 - "$ELEMENT_DIR" "$TARGET" <<'PYEOF'
+import json, os, shutil, subprocess, sys, datetime
+
+element_dir, target = sys.argv[1], sys.argv[2]
+
+if os.path.realpath(target) == os.path.realpath(element_dir):
+    sys.exit("✗ Refusing to install into the Element's own folder (Elements don't install into themselves).")
+
+manifest_path = os.path.join(element_dir, "rasa.json")
+if not os.path.isfile(manifest_path):
+    sys.exit(f"✗ rasa.json not found at {manifest_path}")
+m = json.load(open(manifest_path))
+
+name, kind, version = m["name"], m["kind"], m["version"]
+repo, branch = m["source"]["repo"], m["source"].get("branch", "main")
+def repo_folder(url):
+    return url.rstrip("/").removesuffix(".git").rsplit("/", 1)[-1]
+
+folder = repo_folder(repo)  # the repo name, e.g. "domain-code" — not the checkout dir
+
+def git(*args, cwd=None):
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    return r.returncode, r.stdout.strip()
+
+# `rev-parse --verify --quiet` prints nothing (not "HEAD") in a commit-less repo,
+# so the lockfile never gets a non-SHA string.
+rc, sha = git("-C", element_dir, "rev-parse", "--verify", "--quiet", "HEAD")
+if rc != 0 or not sha or any(c not in "0123456789abcdef" for c in sha):
+    sha = "uncommitted"
+today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+rasa_dir = os.path.join(target, ".rasa")
+claude_dir = os.path.join(target, ".claude")
+lock_path = os.path.join(rasa_dir, "rasa.lock.json")
+os.makedirs(rasa_dir, exist_ok=True)
+
+print(f"→ Installing {name} @ {version} ({sha[:12]})")
+print(f"  into: {target}\n")
+
+# ---------- Lockfile helpers (Spec §10 elements[], lock_version 2) ----------
+
+def load_lock():
+    if os.path.exists(lock_path):
+        lock = json.load(open(lock_path))
+    else:
+        lock = {}
+    lock["lock_version"] = 2
+    lock.setdefault("elements", [])
+    return lock
+
+def legacy_entry(old):
+    """Convert a pre-SA-036 single-Element lockfile to an elements[] entry."""
+    el = old.get("element") or {}
+    if not el.get("name"):
+        return None
+    return {
+        "name": el["name"], "kind": el.get("kind", ""), "version": old.get("version", ""),
+        "repo": el.get("repo", ""), "branch": el.get("branch", "main"),
+        "pinned_sha": old.get("pinned_sha", ""), "installed_at": old.get("installed_at", ""),
+        "overrides": old.get("overrides", []),
+    }
+
+def upsert(lock, entry, replace=True):
+    for i, e in enumerate(lock["elements"]):
+        if e.get("name") == entry["name"]:
+            if replace:
+                # Overrides are the project's decisions; an install never drops them.
+                entry["overrides"] = e.get("overrides", []) or entry.get("overrides", [])
+                lock["elements"][i] = entry
+            return
+    lock["elements"].append(entry)
+
+def write_lock(lock):
+    with open(lock_path, "w") as f:
+        json.dump(lock, f, indent=2)
+        f.write("\n")
+
+# ---------- Migrate legacy paths ----------
+
+lock = load_lock()
+legacy_lock = os.path.join(claude_dir, "rasa.lock.json")
+if os.path.exists(legacy_lock):
+    try:
+        old = json.load(open(legacy_lock))
+        entries = old.get("elements") if isinstance(old.get("elements"), list) else [legacy_entry(old)]
+        for e in filter(None, entries):
+            upsert(lock, e, replace=False)
+        write_lock(lock)
+        os.remove(legacy_lock)
+        print("  migrate: .claude/rasa.lock.json → folded into .rasa/rasa.lock.json")
+    except (ValueError, KeyError) as exc:
+        print(f"  ⚠ migrate: could not read .claude/rasa.lock.json ({exc}); left in place", file=sys.stderr)
+
+legacy_identity = os.path.join(claude_dir, "rasa-identity.md")
+if os.path.exists(legacy_identity):
+    os.remove(legacy_identity)
+    print("  migrate: removed .claude/rasa-identity.md (now per Element under .rasa/identity/)")
+
+legacy_depl, depl = os.path.join(claude_dir, "rasa-deployment.md"), os.path.join(rasa_dir, "deployment.md")
+if os.path.exists(legacy_depl):
+    if os.path.exists(depl) and "[what is this?" in open(legacy_depl).read():
+        os.remove(legacy_depl)  # an unfilled placeholder re-seeded by an older installer
+    elif os.path.exists(depl):
+        print("  ⚠ migrate: both .claude/rasa-deployment.md and .rasa/deployment.md exist — left both; merge by hand", file=sys.stderr)
+    else:
+        shutil.move(legacy_depl, depl)
+        print("  migrate: .claude/rasa-deployment.md → .rasa/deployment.md")
+
+kit_dir = os.path.join(rasa_dir, "kit", folder)
+legacy_kit_root = os.path.join(target, "kit")
+known = {repo_folder(e.get("repo", "")): e.get("repo", "") for e in lock["elements"]}
+known[folder] = repo
+if os.path.isdir(legacy_kit_root):
+    for sub in sorted(os.listdir(legacy_kit_root)):
+        src, dst = os.path.join(legacy_kit_root, sub), os.path.join(rasa_dir, "kit", sub)
+        if sub not in known or not os.path.isdir(os.path.join(src, ".git")) or os.path.exists(dst):
+            continue
+        _, origin = git("-C", src, "remote", "get-url", "origin")
+        if repo_folder(origin) == sub and origin.rstrip("/").removesuffix(".git") == known[sub].rstrip("/").removesuffix(".git"):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.move(src, dst)
+            print(f"  migrate: kit/{sub} → .rasa/kit/{sub}")
+    try:
+        os.rmdir(legacy_kit_root)  # only if now empty; a project's own kit/ is never touched
+    except OSError:
+        pass
+
+# ---------- element.files[] ----------
+
+# Recorded overrides are the project's decisions: a reinstall never overwrites them.
+mine = next((e for e in lock["elements"] if e.get("name") == name), {})
+overridden = {os.path.normpath(o.get("path", "")) for o in mine.get("overrides", [])}
+kept = []
+
+def copy_file(s, d):
+    rel = os.path.normpath(os.path.relpath(d, target))
+    twin = rel.replace(os.path.join(".agents", "skills"), os.path.join(".claude", "skills"), 1)
+    if rel in overridden or twin in overridden:  # a skill override covers both runtime copies
+        kept.append(rel)
+        return
+    os.makedirs(os.path.dirname(d), exist_ok=True)
+    shutil.copy2(s, d)
+
+def place(src, dst, policy):
+    if policy == "directory-mirror":
+        if os.path.isdir(src):
+            for root, _, files in os.walk(src):
+                for f in files:
+                    s = os.path.join(root, f)
+                    copy_file(s, os.path.join(dst, os.path.relpath(s, src)))
+    elif policy == "file-replace":
+        copy_file(src, dst)
+
+applied = 0
+for entry in m.get("element", {}).get("files", []):
+    policy = entry["policy"]
+    if policy == "opt-in":
+        continue
+    if policy not in ("directory-mirror", "file-replace"):
+        print(f"  ⚠ unknown element.files[] policy: {policy} for {entry['from']}", file=sys.stderr)
+        continue
+    src = os.path.join(element_dir, entry["from"])
+    place(src, os.path.join(target, entry["to"]), policy)
+    applied += 1
+    # SC-005: every skill also lands where Codex / AGENTS.md agents look.
+    to = entry["to"]
+    if to.startswith(".claude/skills/"):
+        place(src, os.path.join(target, ".agents/skills/", to[len(".claude/skills/"):]), policy)
+print(f"  element: {applied} entries applied (skills mirrored to .claude/skills + .agents/skills)")
+for rel in sorted(set(kept)):
+    print(f"  element: kept override {rel}")
+
+# ---------- seed.files[] ----------
+
+subs = {
+    "{{ELEMENT_NAME}}": name, "{{ELEMENT_KIND}}": kind, "{{ELEMENT_VERSION}}": version,
+    "{{ELEMENT_REPO}}": repo, "{{ELEMENT_BRANCH}}": branch, "{{ELEMENT_SHA}}": sha, "{{TODAY}}": today,
+}
+for entry in m.get("seed", {}).get("files", []):
+    src, dst, policy = os.path.join(element_dir, entry["from"]), os.path.join(target, entry["to"]), entry["policy"]
+    if os.path.realpath(dst) == os.path.realpath(legacy_lock):
+        continue  # pre-SA-036 lockfile seeds are superseded by the upsert below
+    if policy == "skip-if-exists" and os.path.exists(dst):
+        print(f"  seed: skip (exists) {entry['to']}")
+        continue
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if policy == "init-only-with-sha":
+        text = open(src).read()
+        for k, v in subs.items():
+            text = text.replace(k, v)
+        open(dst, "w").write(text)
+    elif policy in ("skip-if-exists", "file-replace"):
+        shutil.copy2(src, dst)
+    else:
+        print(f"  ⚠ unknown seed.files[] policy: {policy} for {entry['from']}", file=sys.stderr)
+        continue
+    print(f"  seed: {entry['to']}")
+
+# ---------- Corpus stores (SA-038 CO-004) ----------
+# A corpus Element's skills and structure install above, like a module's. Its
+# stores (corpus.json) go to two homes: `read` stores to .rasa/corpora/<name>/
+# (managed, gitignored, replaced every install); `write` stores seeded once
+# into corpora/<name>/ (project-owned). External databases are never copied.
+
+if kind == "corpus":
+    cj = os.path.join(element_dir, "corpus.json")
+    if not os.path.isfile(cj):
+        sys.exit("✗ kind corpus but no corpus.json at the repo root (SA-038 CO-003)")
+    corpus = json.load(open(cj))
+    cname = corpus.get("name") or name.split(".", 2)[-1]
+    read_home = os.path.join(rasa_dir, "corpora", cname)
+    write_home = os.path.join(target, "corpora", cname)
+    os.makedirs(read_home, exist_ok=True)
+    shutil.copy2(cj, os.path.join(read_home, "corpus.json"))
+    for st in corpus.get("stores", []):
+        sid, path = st.get("id", "?"), st.get("path")
+        if st.get("connection"):
+            ok = "set" if os.environ.get(st["connection"]) else "NOT set in this shell"
+            print(f"  corpus: {sid} — external {st.get('type')} via ${st['connection']} ({ok}); never copied")
+            continue
+        if not path:
+            print(f"  ⚠ corpus: store {sid} has neither path nor connection — skipped", file=sys.stderr)
+            continue
+        src = os.path.join(element_dir, path)
+        if not os.path.exists(src):
+            print(f"  ⚠ corpus: store {sid} path {path} is missing from the Element — skipped", file=sys.stderr)
+            continue
+        if st.get("access", "read") == "write":
+            dst = os.path.join(write_home, path)
+            if os.path.exists(dst):
+                print(f"  corpus: {sid} — skip (exists) corpora/{cname}/{path}")
+                continue
+            home = f"corpora/{cname}/{path}"
+        else:
+            dst = os.path.join(read_home, path)
+            if os.path.isdir(dst) and not os.path.islink(dst):
+                shutil.rmtree(dst)
+            home = f".rasa/corpora/{cname}/{path}"
+        os.makedirs(os.path.dirname(dst.rstrip("/")), exist_ok=True)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+        print(f"  corpus: {sid} ({st.get('type')}, {st.get('access', 'read')}) → {home}")
+    gi_lines = open(os.path.join(rasa_dir, ".gitignore")).read().splitlines() \
+        if os.path.exists(os.path.join(rasa_dir, ".gitignore")) else []
+    if "corpora/" not in gi_lines:
+        with open(os.path.join(rasa_dir, ".gitignore"), "a") as f:
+            f.write("corpora/\n")
+
+# ---------- Lockfile upsert (SC-003) ----------
+
+lock = load_lock()
+upsert(lock, {
+    "name": name, "kind": kind, "nature": m.get("nature", ""), "version": version, "repo": repo, "branch": branch,
+    "pinned_sha": sha, "installed_at": today, "bin_init_ran": True, "overrides": [],
+})
+write_lock(lock)
+print(f"  lock: upserted {name} in .rasa/rasa.lock.json ({len(lock['elements'])} Element(s) tracked)")
+
+# ---------- .rasa/kit/<folder>/ stash (gitignored) ----------
+
+gi = os.path.join(rasa_dir, ".gitignore")
+lines = open(gi).read().splitlines() if os.path.exists(gi) else []
+if "kit/" not in lines:
+    with open(gi, "a") as f:
+        f.write("kit/\n")
+
+if sha == "uncommitted" or shutil.which("git") is None:
+    print("  kit: skipped (Element has no commit, or git unavailable)")
+elif os.path.isdir(os.path.join(kit_dir, ".git")):
+    print(f"  kit: .rasa/kit/{folder} already present (left as-is; /sync advances it)")
+else:
+    os.makedirs(os.path.dirname(kit_dir), exist_ok=True)
+    rc, _ = git("clone", "--quiet", element_dir, kit_dir)
+    if rc == 0:
+        git("-C", kit_dir, "remote", "set-url", "origin", repo)
+        git("-C", kit_dir, "checkout", "--quiet", sha)
+        print(f"  kit: cloned → .rasa/kit/{folder} (origin {repo}, pinned {sha[:12]})")
+    else:
+        print(f"  ⚠ kit: clone failed for {folder} — /sync + /promote clone on first use", file=sys.stderr)
+
+# ---------- Identity (SC-004) ----------
+# Generated for this Element and for every other lockfile entry whose kit clone
+# exists, so /whoami works even when older Elements' installers ran.
+
+idir = os.path.join(rasa_dir, "identity")
+os.makedirs(idir, exist_ok=True)
+
+def write_identity(man, pin, installed):
+    n, k = man["name"], man["kind"]
+    idn = (man.get("rasa") or {}).get("identity") or {}
+    speaks = k in ("tenant", "domain")
+    open(os.path.join(idir, f"{n}.md"), "w").write(f"""# `{n}` — identity
+
+*(GENERATED by `bin/init`; regenerated every install. Do not edit.)*
+
+- **Element:** `{n}` — {idn.get('one_liner') or f'a RasaOS {k}'}
+- **Kind:** {k} · **Role:** {idn.get('role') or k}
+- **Subject:** {idn.get('subject') or ''}
+- **Goal:** {idn.get('goal') or ''}
+- **Pinned:** `{pin}` · {man.get('version', '')} · installed {installed}
+- **Speaks for the project:** {"yes — a " + k + " is a primary Element" if speaks else "no — a " + k + " is an installed capability, never the project's identity"}
+
+`/whoami` composes the project's identity from its primary Element(s) (tenant,
+else domain) plus `.rasa/deployment.md`.
+""")
+    return n
+
+written = [write_identity(m, sha, today)]
+for e in lock["elements"]:
+    kd = os.path.join(rasa_dir, "kit", repo_folder(e.get("repo", "")))
+    if e.get("name") == name or not os.path.isdir(os.path.join(kd, ".git")):
+        continue
+    rc, raw = git("-C", kd, "show", f"{e.get('pinned_sha')}:rasa.json")
+    if rc == 0:
+        try:
+            written.append(write_identity(json.loads(raw), e.get("pinned_sha", ""), e.get("installed_at", "")))
+        except (ValueError, KeyError):
+            pass
+print(f"  identity: .rasa/identity/ — {', '.join(written)}")
+
+claude_md = os.path.join(target, "CLAUDE.md")
+if os.path.exists(claude_md) and os.path.exists(os.path.join(target, "AGENTS.md")) \
+        and "@AGENTS.md" not in open(claude_md).read():
+    print("  note: CLAUDE.md is project-owned and was left alone; add the line `@AGENTS.md` to it so Claude Code reads the shared contract.")
+
+print(f"\n✓ {name} @ {version} installed into {target}")
+PYEOF

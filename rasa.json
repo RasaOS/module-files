@@ -1,0 +1,119 @@
+{
+  "$schema": "https://rasa-os.github.io/schema/rasa.schema.v1.json",
+  "contract_version": "1.4.0",
+  "name": "rasa.module.files",
+  "version": "0.1.0",
+  "kind": "module",
+  "nature": "brain",
+  "aliases": [
+    "module-files",
+    "files"
+  ],
+  "description": "RasaOS · Module · Files. A mini brain that is a host file manager — the RasaOS module version of Finder or Explorer. It learns the platform (macOS, Windows, Linux), the volumes and the person's kinds of work (legal, code, photo, video…), keeps a private index of the host's files as a project-local corpus, and finds files from a plain description (\"the medical review from 2006\") by researching like an assistant: terms and synonyms, dates, kinds, the index plus the platform's own search (Spotlight, Windows Search, locate, Tracker, Baloo, Recoll, Everything), then opening the best candidates to confirm. Organises files only on approval, logged and undoable; never deletes.",
+  "source": {
+    "repo": "https://github.com/RasaOS/module-files",
+    "branch": "main"
+  },
+  "tier": "Pro",
+  "capabilities": [
+    "files.find",
+    "files.index",
+    "files.platform-probe",
+    "files.organize"
+  ],
+  "permissions": [
+    "fs:read",
+    "fs:write",
+    "shell:exec"
+  ],
+  "requires": {
+    "parent_kind": [
+      "domain",
+      "role",
+      "tenant"
+    ],
+    "elements": [
+      {
+        "name": "rasa.core",
+        "version": ">=0.6.0"
+      }
+    ]
+  },
+  "rasa": {
+    "role": "L1-mountable-capability",
+    "shape_pattern": "toolkit",
+    "note": "Brain + deterministic tool. The skills think (find, files-setup, files-index, files-manage); .rasa/bin/files (Python standard library) probes the host, keeps the index, queries native search, ranks, inspects, and moves with an undo log. The map the brain learns (AREAS, LEXICON) is project-owned under .rasa/local/files/; the index is the project-local corpus `files` (SA-038 CO-005), gitignored and private to the host. Relationship to canon triage SA-025 (kernel FileManager) and SA-029 (kernel DocumentManager): those are kernel services for a tenant's working tree and for vector documents; this module is the host-side finder brain. It can use them as backends once they ship.",
+    "identity": {
+      "one_liner": "a host file manager that learns the machine and finds files from a description",
+      "role": "module",
+      "subject": "files on this computer — platform, volumes, kinds of work, the index",
+      "goal": "find any file the person describes, and keep their files organised the way they work"
+    },
+    "corpora": [
+      {
+        "name": "files",
+        "purpose": "The host's private file index (metadata + extracted text, FTS5), built by `files index`; the find skill searches it alongside native search."
+      }
+    ]
+  },
+  "element": {
+    "description": "Element-owned files, refreshed on every install. The map and the index are project-owned and live under .rasa/local/ (see seed.files and the files corpus).",
+    "files": [
+      {
+        "from": "content/skills/find/",
+        "to": ".claude/skills/find/",
+        "policy": "directory-mirror",
+        "note": "The core skill: find a file from a plain description, with evidence."
+      },
+      {
+        "from": "content/skills/files-setup/",
+        "to": ".claude/skills/files-setup/",
+        "policy": "directory-mirror",
+        "note": "Learn the platform, volumes and kinds of work; configure and build the first index."
+      },
+      {
+        "from": "content/skills/files-index/",
+        "to": ".claude/skills/files-index/",
+        "policy": "directory-mirror",
+        "note": "Refresh, extend or rebuild the index."
+      },
+      {
+        "from": "content/skills/files-manage/",
+        "to": ".claude/skills/files-manage/",
+        "policy": "directory-mirror",
+        "note": "Organise on approval: logged, undoable moves; trash, never delete."
+      },
+      {
+        "from": "content/bin/files",
+        "to": ".rasa/bin/files",
+        "policy": "file-replace",
+        "note": "The deterministic tool: probe / index / search / inspect / remember / status / move / trash / undo."
+      },
+      {
+        "from": "content/rules/files-rules.md",
+        "to": ".rasa/rules/module-files/files-rules.md",
+        "policy": "file-replace",
+        "note": "Where things live, privacy, safety, the search method."
+      }
+    ]
+  },
+  "seed": {
+    "files": [
+      {
+        "from": "seed/AREAS.md",
+        "to": ".rasa/local/files/AREAS.md",
+        "policy": "skip-if-exists",
+        "note": "Where each kind of work lives on this computer (filled by files-setup)."
+      },
+      {
+        "from": "seed/LEXICON.md",
+        "to": ".rasa/local/files/LEXICON.md",
+        "policy": "skip-if-exists",
+        "note": "The person's words → places, people, projects."
+      }
+    ]
+  },
+  "scaffold": {
+    "directories": []
+  }
+}

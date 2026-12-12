@@ -1,0 +1,849 @@
+#!/usr/bin/env python3
+"""files — the deterministic half of rasa.module.files. Installed at .rasa/bin/files.
+
+The `find` skill does the thinking (what the person means, which words and
+dates to try, which candidates really match). This script does the parts with
+one right answer: learning the host, keeping the index, asking the platform's
+own search (Spotlight, Windows Search, locate, Tracker, Baloo, Recoll,
+Everything), merging and ranking hits, and moving files with an undo log.
+Standard library only (rules: .rasa/rules/module-files/files-rules.md).
+
+Usage:
+  files probe [--write]                     platform, volumes, search backends (--write: PLATFORM.md + VOLUMES.md)
+  files index [--init] [--full] [--root P]… [--max-files N]
+                                            build/refresh the index (corpus `files`, store `index`)
+  files search <terms…> [--any] [--after YYYY[-MM[-DD]]] [--before …] [--year YYYY]
+               [--kind document,pdf,…] [--in PATH]… [--backend index,native,name] [--limit N] [--json]
+  files inspect <path> [--chars N] [--ocr] [--json]
+                                            metadata + a text preview, to confirm a candidate (--ocr: images, via tesseract)
+  files remember <path> --query "…"         record a confirmed find (boosts it next time)
+  files status [--json]                     index size, last run, roots, backends
+  files move <src> <dst> [--yes]            move/rename (dry run unless --yes), logged for undo
+  files trash <path> [--yes]                send to the OS trash (never deletes), logged
+  files undo [--yes]                        reverse the last logged move
+
+Paths: config + brain map in .rasa/local/files/; index at
+.rasa/local/corpora/files/data/index.db (gitignored). --root <dir> on the
+command line before the verb picks the project root.
+
+Exit: 0 ok · 1 operational error · 2 usage error · 3 refused (preconditions).
+"""
+import datetime as dt
+import json
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import zipfile
+
+# ----------------------------------------------------------------- locations
+
+def find_root(start):
+    d = os.path.abspath(start)
+    while True:
+        if os.path.isdir(os.path.join(d, ".rasa")):
+            return d
+        if os.path.dirname(d) == d:
+            return os.path.abspath(start)
+        d = os.path.dirname(d)
+
+
+ROOT = None
+SYSTEM = platform.system()  # Darwin | Linux | Windows
+
+
+def p(*parts):
+    return os.path.join(ROOT, *parts)
+
+
+def brain_dir():
+    return p(".rasa", "local", "files")
+
+
+def corpus_dir():
+    return p(".rasa", "local", "corpora", "files")
+
+
+def db_path():
+    return os.path.join(corpus_dir(), "data", "index.db")
+
+
+def die(msg, code=1):
+    print(f"files: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+class Refused(Exception):
+    pass
+
+
+def run(cmd, timeout=20, input_text=None):
+    """Run a command; return stdout ('' on any failure). Never raises."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input_text,
+                           errors="replace")
+        return r.stdout if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+# ----------------------------------------------------------------- config
+
+HOME = os.path.expanduser("~")
+DEFAULT_EXCLUDES = [
+    ".git", "node_modules", ".venv", "venv", "__pycache__", ".cache", ".Trash", "$RECYCLE.BIN",
+    "System Volume Information", ".ssh", ".gnupg", ".aws", ".kube", ".docker", "Keychains",
+    "Library/Caches", "Library/Containers", "Library/Group Containers", "Library/Application Support",
+    "Library/Mail", "Library/Messages", "AppData", ".local/share/Trash", "proc", "sys", "dev",
+    ".rasa/local/corpora",
+]
+DEFAULT_CONFIG = {
+    "roots": [HOME],
+    "excludes": DEFAULT_EXCLUDES,
+    "skip_hidden": True,
+    "max_text_kb": 64,
+    "extract": True,
+    "backends": "auto",
+}
+
+
+def load_config():
+    path = os.path.join(brain_dir(), "config.json")
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.isfile(path):
+        try:
+            cfg.update(json.load(open(path, encoding="utf-8")))
+        except ValueError as e:
+            die(f"{os.path.relpath(path, ROOT)} is not valid JSON ({e})")
+    cfg["roots"] = [os.path.abspath(os.path.expanduser(r)) for r in cfg["roots"]]
+    return cfg
+
+
+# ----------------------------------------------------------------- kinds
+
+KINDS = {
+    "pdf": "pdf",
+    "doc": "document", "docx": "document", "rtf": "document", "odt": "document", "pages": "document",
+    "txt": "document", "md": "document", "tex": "document", "wpd": "document", "epub": "document",
+    "xls": "spreadsheet", "xlsx": "spreadsheet", "csv": "spreadsheet", "ods": "spreadsheet", "numbers": "spreadsheet",
+    "ppt": "presentation", "pptx": "presentation", "odp": "presentation", "key": "presentation",
+    "eml": "email", "msg": "email", "mbox": "email",
+    "jpg": "image", "jpeg": "image", "png": "image", "heic": "image", "gif": "image", "tif": "image",
+    "tiff": "image", "bmp": "image", "webp": "image", "raw": "image", "cr2": "image", "nef": "image",
+    "arw": "image", "dng": "image", "psd": "design", "ai": "design", "sketch": "design", "fig": "design",
+    "xd": "design", "afphoto": "design", "afdesign": "design", "svg": "design",
+    "mp4": "video", "mov": "video", "m4v": "video", "avi": "video", "mkv": "video", "webm": "video",
+    "prproj": "video-project", "fcpxml": "video-project", "drp": "video-project", "aep": "video-project",
+    "mp3": "audio", "wav": "audio", "aiff": "audio", "flac": "audio", "m4a": "audio", "aac": "audio",
+    "logicx": "audio-project", "als": "audio-project",
+    "zip": "archive", "tar": "archive", "gz": "archive", "tgz": "archive", "7z": "archive", "rar": "archive",
+    "dmg": "archive", "iso": "archive",
+    "py": "code", "js": "code", "ts": "code", "tsx": "code", "jsx": "code", "go": "code", "rs": "code",
+    "java": "code", "kt": "code", "swift": "code", "c": "code", "h": "code", "cpp": "code", "cs": "code",
+    "rb": "code", "php": "code", "sh": "code", "sql": "code", "html": "code", "css": "code",
+    "json": "data", "yaml": "data", "yml": "data", "xml": "data", "toml": "data", "db": "data", "sqlite": "data",
+}
+TEXT_EXT = {"txt", "md", "csv", "tex", "json", "yaml", "yml", "xml", "toml", "html", "css", "eml", "rtf",
+            "py", "js", "ts", "tsx", "jsx", "go", "rs", "java", "kt", "swift", "c", "h", "cpp", "cs", "rb",
+            "php", "sh", "sql"}
+ZIP_XML = {"docx": ("word/document.xml",), "xlsx": ("xl/sharedStrings.xml",), "pptx": ("ppt/slides/",),
+           "odt": ("content.xml",), "ods": ("content.xml",), "odp": ("content.xml",), "pages": ("index.xml",)}
+
+
+def kind_of(name):
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    return ext, KINDS.get(ext, "other")
+
+
+# ----------------------------------------------------------------- text extraction
+
+TAG = re.compile(r"<[^>]+>")
+SPACE = re.compile(r"\s+")
+
+
+def extract_text(path, ext, limit):
+    """Best-effort plain text, at most `limit` chars. '' when nothing usable."""
+    try:
+        if ext in TEXT_EXT:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read(limit)
+        if ext in ZIP_XML:
+            out = []
+            with zipfile.ZipFile(path) as z:
+                for member in z.namelist():
+                    if any(member.startswith(pfx) for pfx in ZIP_XML[ext]) and member.endswith(".xml"):
+                        out.append(TAG.sub(" ", z.read(member)[: limit * 4].decode("utf-8", "replace")))
+                        if sum(map(len, out)) > limit:
+                            break
+            return SPACE.sub(" ", " ".join(out))[:limit]
+        if ext == "pdf" and shutil.which("pdftotext"):
+            return run(["pdftotext", "-l", "8", "-q", path, "-"], timeout=30)[:limit]
+        if ext in ("doc", "rtf", "odt", "wpd") and shutil.which("textutil"):
+            return run(["textutil", "-convert", "txt", "-stdout", path], timeout=30)[:limit]
+    except (OSError, zipfile.BadZipFile, KeyError, RuntimeError):
+        return ""
+    return ""
+
+
+# ----------------------------------------------------------------- probe
+
+def volumes():
+    vols = []
+    if SYSTEM == "Darwin":
+        for line in run(["df", "-kP"]).splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 6 and parts[0].startswith("/dev/"):
+                mnt = " ".join(parts[5:])
+                if mnt.startswith("/System/Volumes/") and mnt != "/System/Volumes/Data":
+                    continue
+                vols.append({"mount": mnt, "device": parts[0], "size_gb": round(int(parts[1]) / 1e6, 1),
+                             "free_gb": round(int(parts[3]) / 1e6, 1)})
+    elif SYSTEM == "Linux":
+        out = run(["findmnt", "-J", "-b", "-o", "TARGET,SOURCE,FSTYPE,SIZE,AVAIL", "--real"])
+        try:
+            def walk(nodes):
+                for n in nodes:
+                    if n.get("fstype") not in ("squashfs", "tmpfs", "devtmpfs", "overlay") and n.get("size"):
+                        vols.append({"mount": n["target"], "device": n.get("source"), "fstype": n.get("fstype"),
+                                     "size_gb": round(int(n["size"]) / 1e9, 1),
+                                     "free_gb": round(int(n.get("avail") or 0) / 1e9, 1)})
+                    walk(n.get("children", []))
+            walk(json.loads(out).get("filesystems", []) if out else [])
+        except (ValueError, TypeError):
+            pass
+    elif SYSTEM == "Windows":
+        for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            mnt = f"{letter}:\\"
+            if os.path.exists(mnt):
+                try:
+                    u = shutil.disk_usage(mnt)
+                    vols.append({"mount": mnt, "size_gb": round(u.total / 1e9, 1), "free_gb": round(u.free / 1e9, 1)})
+                except OSError:
+                    pass
+    return vols
+
+
+def health_path():
+    return os.path.join(brain_dir(), "backends.json")
+
+
+def backend_down(name):
+    """True when the last probe found this backend present but not answering (search then skips it)."""
+    try:
+        h = json.load(open(health_path(), encoding="utf-8")).get("backends", {}).get(name)
+    except (OSError, ValueError):
+        return False
+    return bool(h) and "not answering" in h.get("status", "")
+
+
+def locate_ready():
+    """macOS ships locate but never builds its database unless asked; an empty locate is worse than none."""
+    if SYSTEM != "Darwin":
+        return True
+    try:
+        return os.path.getsize("/var/db/locate.database") > 0
+    except OSError:
+        return False
+
+
+def backends():
+    b = {}
+    if SYSTEM == "Darwin" and shutil.which("mdfind"):
+        # mdutil -s is unreliable on recent macOS (exits non-zero on the Data volume); ask Spotlight itself
+        # a trivial name query that must finish fast; a broad count can take minutes on a big home folder
+        try:
+            ok = subprocess.run(["mdfind", "-count", "-onlyin", HOME, "kMDItemFSName == 'zzq-rasa-files-probe'"],
+                                capture_output=True, timeout=10).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        b["spotlight"] = {"tool": "mdfind", "status": "answering" if ok else "not answering (indexing off or still building?)"}
+    if SYSTEM == "Windows" and shutil.which("powershell"):
+        b["windows-search"] = {"tool": "powershell (Windows.Search SystemIndex via OLE DB)"}
+    if shutil.which("es") or shutil.which("es.exe"):
+        b["everything"] = {"tool": "es"}
+    for name, tool in (("plocate", "plocate"), ("locate", "locate"), ("tracker", "tracker3"),
+                       ("baloo", "baloosearch"), ("recoll", "recollq")):
+        if shutil.which(tool) and not (name == "locate" and not locate_ready()):
+            b[name] = {"tool": tool}
+    extract = [t for t in ("pdftotext", "textutil", "tesseract") if shutil.which(t)]
+    return b, extract
+
+
+def probe(write):
+    b, extract = backends()
+    info = {
+        "system": SYSTEM, "release": platform.release(), "version": platform.version(),
+        "machine": platform.machine(), "host": platform.node(), "home": HOME,
+        "volumes": volumes(), "backends": b, "extractors": extract + ["zip-xml (docx/xlsx/pptx/odt)", "plain text"],
+        "probed": dt.datetime.now().isoformat(timespec="seconds"),
+    }
+    if SYSTEM == "Darwin":
+        info["os_name"] = "macOS " + run(["sw_vers", "-productVersion"]).strip()
+    os.makedirs(brain_dir(), exist_ok=True)
+    json.dump({"probed": info["probed"], "backends": b}, open(health_path(), "w", encoding="utf-8"), indent=2)
+    if write:
+        gen = "*(GENERATED by `files probe --write`. Re-run after hardware or OS changes; put notes in AREAS.md.)*"
+        lines = [f"# Platform\n\n{gen}\n",
+                 f"- **System:** {info.get('os_name') or SYSTEM} {info['release']} ({info['machine']})",
+                 f"- **Host:** {info['host']} · **Home:** `{HOME}`",
+                 f"- **Probed:** {info['probed']}", "", "## Search backends", ""]
+        for k, v in sorted(b.items()):
+            lines.append(f"- **{k}** — `{v['tool']}`" + (f" ({v['status']})" if v.get("status") else ""))
+        if not b:
+            lines.append("- none native — the module's own index is the only search")
+        lines += ["", "## Text extractors", ""] + [f"- {e}" for e in info["extractors"]]
+        open(os.path.join(brain_dir(), "PLATFORM.md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+        vl = [f"# Volumes\n\n{gen}\n", "| Mount | Size GB | Free GB | Device |", "|---|---|---|---|"]
+        vl += [f"| `{v['mount']}` | {v['size_gb']} | {v['free_gb']} | {v.get('device', '')} |" for v in info["volumes"]]
+        open(os.path.join(brain_dir(), "VOLUMES.md"), "w", encoding="utf-8").write("\n".join(vl) + "\n")
+        print("wrote .rasa/local/files/PLATFORM.md and VOLUMES.md", file=sys.stderr)
+    print(json.dumps(info, indent=2))
+    return 0
+
+
+# ----------------------------------------------------------------- index
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS files (
+  path TEXT PRIMARY KEY, name TEXT, ext TEXT, kind TEXT, size INTEGER,
+  mtime REAL, ctime REAL, root TEXT, has_text INTEGER DEFAULT 0, seen REAL);
+CREATE INDEX IF NOT EXISTS files_mtime ON files(mtime);
+CREATE INDEX IF NOT EXISTS files_kind ON files(kind);
+CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(path UNINDEXED, name, dirs, body, tokenize='unicode61 remove_diacritics 2');
+CREATE TABLE IF NOT EXISTS finds (query TEXT, path TEXT, at REAL);
+CREATE TABLE IF NOT EXISTS runs (started REAL, finished REAL, scanned INTEGER, changed INTEGER, removed INTEGER, roots TEXT);
+"""
+
+CORPUS_JSON = {
+    "name": "files",
+    "description": "This host's file index, built by rasa.module.files: every indexed file's path, kind, size and dates, plus extracted text for full-text search.",
+    "entry_id": "{store}/{path}",
+    "provenance": "Generated on this host by `.rasa/bin/files index` from the roots in .rasa/local/files/config.json. Private to the host: never commit or copy it.",
+    "stores": [{"id": "index", "type": "sqlite", "path": "data/index.db", "access": "write",
+                "description": "SQLite: files (metadata), fts (FTS5 over name, folders and text), finds (confirmed finds), runs (index history)."}],
+}
+
+
+def open_db(create=False):
+    if not os.path.isfile(db_path()) and not create:
+        raise Refused("no index yet — run `.rasa/bin/files index --init` (the files-setup skill does this)")
+    os.makedirs(os.path.dirname(db_path()), exist_ok=True)
+    con = sqlite3.connect(db_path())
+    con.executescript(SCHEMA)
+    return con
+
+
+def init_corpus():
+    os.makedirs(os.path.join(corpus_dir(), "data"), exist_ok=True)
+    cj = os.path.join(corpus_dir(), "corpus.json")
+    if not os.path.exists(cj):
+        json.dump(CORPUS_JSON, open(cj, "w", encoding="utf-8"), indent=2)
+        print("created .rasa/local/corpora/files/corpus.json", file=sys.stderr)
+    gi = os.path.join(corpus_dir(), ".gitignore")
+    if not os.path.exists(gi):
+        open(gi, "w").write("# the host's file index is private; never commit it\ndata/\n")
+    os.makedirs(brain_dir(), exist_ok=True)
+    cfg = os.path.join(brain_dir(), "config.json")
+    if not os.path.exists(cfg):
+        json.dump(DEFAULT_CONFIG, open(cfg, "w", encoding="utf-8"), indent=2)
+        print("created .rasa/local/files/config.json (roots: your home folder — edit to taste)", file=sys.stderr)
+
+
+BUNDLES = {"app", "photoslibrary", "logicx", "fcpbundle", "pages", "numbers", "key", "bundle", "framework"}
+
+
+def excluded(path, cfg, ex_names, ex_paths):
+    base = os.path.basename(path)
+    if base in ex_names or (cfg["skip_hidden"] and base.startswith(".") and base not in (".",)):
+        return True
+    norm = path.replace("\\", "/")
+    return any(norm.endswith("/" + e) or ("/" + e + "/") in norm + "/" for e in ex_paths)
+
+
+def index(args):
+    if "--init" in args:
+        init_corpus()
+    cfg = load_config()
+    roots = [os.path.abspath(os.path.expanduser(r)) for r in opt_list(args, "--root")] or cfg["roots"]
+    max_files = int(opt(args, "--max-files") or 0)
+    full = "--full" in args
+    ex_names = {e for e in cfg["excludes"] if "/" not in e}
+    ex_paths = [e for e in cfg["excludes"] if "/" in e]
+    con = open_db(create=True)
+    known = {} if full else {r[0]: (r[1], r[2]) for r in con.execute("SELECT path, size, mtime FROM files")}
+    started, scanned, changed = time.time(), 0, 0
+    limit = int(cfg["max_text_kb"]) * 1024
+    seen = set()
+    for root in roots:
+        if not os.path.isdir(root):
+            print(f"files: skip missing root {root}", file=sys.stderr)
+            continue
+        stack = [root]
+        while stack:
+            d = stack.pop()
+            try:
+                entries = list(os.scandir(d))
+            except OSError:
+                continue
+            for e in entries:
+                if excluded(e.path, cfg, ex_names, ex_paths):
+                    continue
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        # macOS bundles (.app, .photoslibrary, .logicx …) are one item, not a tree
+                        if not ("." in e.name and e.name.rsplit(".", 1)[-1].lower() in BUNDLES):
+                            stack.append(e.path)
+                            continue
+                    elif not e.is_file(follow_symlinks=False):
+                        continue
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                scanned += 1
+                seen.add(e.path)
+                if known.get(e.path) == (st.st_size, st.st_mtime):
+                    continue
+                ext, kind = kind_of(e.name)
+                body = extract_text(e.path, ext, limit) if cfg["extract"] and e.is_file() else ""
+                ctime = getattr(st, "st_birthtime", st.st_ctime)
+                con.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            (e.path, e.name, ext, kind, st.st_size, st.st_mtime, ctime, root, int(bool(body)), started))
+                con.execute("DELETE FROM fts WHERE path = ?", (e.path,))
+                dirs = os.path.dirname(os.path.relpath(e.path, root)).replace(os.sep, " ")
+                con.execute("INSERT INTO fts VALUES (?,?,?,?)", (e.path, re.sub(r"[_\-.]", " ", e.name), dirs, body))
+                changed += 1
+                if changed % 500 == 0:
+                    con.commit()
+                    print(f"files: {scanned} scanned, {changed} indexed…", file=sys.stderr)
+                if max_files and scanned >= max_files:
+                    break
+            if max_files and scanned >= max_files:
+                break
+    removed = 0
+    if not max_files:  # a capped run hasn't seen everything, so it can't judge what's gone
+        gone = [path for path in known if path not in seen and any(path.startswith(r) for r in roots)]
+        for path in gone:
+            con.execute("DELETE FROM files WHERE path = ?", (path,))
+            con.execute("DELETE FROM fts WHERE path = ?", (path,))
+        removed = len(gone)
+    con.execute("INSERT INTO runs VALUES (?,?,?,?,?,?)", (started, time.time(), scanned, changed, removed, json.dumps(roots)))
+    con.commit()
+    print(json.dumps({"scanned": scanned, "indexed": changed, "removed": removed,
+                      "seconds": round(time.time() - started, 1), "roots": roots}))
+    return 0
+
+
+# ----------------------------------------------------------------- search
+
+def parse_date(s, end=False):
+    if not s:
+        return None
+    parts = [int(x) for x in s.split("-")]
+    y, m, d = (parts + [None, None])[:3]
+    if end:
+        if m is None:
+            return dt.datetime(y + 1, 1, 1).timestamp()
+        if d is None:
+            return dt.datetime(y + (m == 12), m % 12 + 1, 1).timestamp()
+        return (dt.datetime(y, m, d) + dt.timedelta(days=1)).timestamp()
+    return dt.datetime(y, m or 1, d or 1).timestamp()
+
+
+def fts_query(terms, any_mode):
+    toks = []
+    for t in terms:
+        t = t.replace('"', "")
+        if not t:
+            continue
+        toks.append(f'"{t}"' if " " in t else f'"{t}"*')
+    return (" OR " if any_mode else " AND ").join(toks)
+
+
+def search_index(terms, f, limit):
+    try:
+        con = open_db()
+    except Refused:
+        return [], "no index"
+    q = fts_query(terms, f["any"])
+    if not q:
+        return [], ""
+    sql = ("SELECT files.path, files.kind, files.size, files.mtime, files.ctime, bm25(fts, 0, 8.0, 3.0, 1.0) AS score, "
+           "snippet(fts, 3, '[', ']', ' … ', 12) FROM fts JOIN files ON files.path = fts.path WHERE fts MATCH ?")
+    rows = con.execute(sql + " ORDER BY score LIMIT ?", (q, limit * 4)).fetchall()
+    # bm25 magnitudes swing with index size; rank is stable, so score by rank (10 for the best hit)
+    return [{"path": r[0], "kind": r[1], "size": r[2], "mtime": r[3], "ctime": r[4],
+             "score": 10.0 / (1 + i), "snippet": SPACE.sub(" ", r[6] or "").strip()} for i, r in enumerate(rows)], ""
+
+
+def search_spotlight(terms, f, limit):
+    if SYSTEM != "Darwin" or not shutil.which("mdfind"):
+        return []
+    joiner = " || " if f["any"] else " && "
+    clauses = [f'(kMDItemTextContent == "*{t}*"cd || kMDItemDisplayName == "*{t}*"cd)' for t in
+               (x.replace('"', "") for x in terms) if t]
+    if not clauses:
+        return []
+    q = "(" + joiner.join(clauses) + ")"
+    if f["after"]:
+        q += f' && kMDItemContentCreationDate >= $time.iso({dt.datetime.fromtimestamp(f["after"]).date()})'
+    if f["before"]:
+        q += f' && kMDItemContentCreationDate < $time.iso({dt.datetime.fromtimestamp(f["before"]).date()})'
+    cmd = ["mdfind"] + sum((["-onlyin", d] for d in f["in"]), []) + [q]
+    return [{"path": x, "score": 5.0} for x in run(cmd, timeout=20).splitlines()[: limit * 4] if x]
+
+
+def search_windows(terms, f, limit):
+    if SYSTEM != "Windows" or not shutil.which("powershell"):
+        return []
+    words = [t.replace("'", "").replace('"', "") for t in terms if t]
+    cond = (" OR " if f["any"] else " AND ").join(f"\"\"{w}\"\"" for w in words)
+    where = f"CONTAINS(*, '{cond}')"
+    for d in f["in"]:
+        where += f" AND SCOPE='file:{d}'"
+    ps = ("$c=New-Object -ComObject ADODB.Connection;$r=New-Object -ComObject ADODB.Recordset;"
+          "$c.Open(\"Provider=Search.CollatorDSO;Extended Properties='Application=Windows';\");"
+          f"$r.Open(\"SELECT TOP {limit * 4} System.ItemPathDisplay FROM SYSTEMINDEX WHERE {where}\",$c);"
+          "while(-not $r.EOF){$r.Fields.Item('System.ItemPathDisplay').Value;$r.MoveNext()}")
+    return [{"path": x.strip(), "score": 5.0} for x in run(["powershell", "-NoProfile", "-Command", ps], 30).splitlines() if x.strip()]
+
+
+def search_name(terms, f, limit):
+    """Name-only search through whatever locate-style tool the host has."""
+    words = [t for t in terms if t]
+    if not words:
+        return []
+    out = ""
+    if shutil.which("es") or shutil.which("es.exe"):
+        out = run(["es", "-n", str(limit * 4)] + words)
+    elif shutil.which("plocate") or (shutil.which("locate") and locate_ready()):
+        tool = "plocate" if shutil.which("plocate") else "locate"
+        out = run([tool, "-i", "-l", str(limit * 4)] + (["-A"] if not f["any"] else []) + words)
+    elif shutil.which("baloosearch"):
+        out = run(["baloosearch", "-l", str(limit * 4)] + words)
+    elif shutil.which("tracker3"):
+        out = "\n".join(l.strip() for l in run(["tracker3", "search", "--limit", str(limit * 4)] + words).splitlines()
+                        if l.strip().startswith(("file://", "/")))
+        out = out.replace("file://", "")
+    elif shutil.which("recollq"):
+        out = "\n".join(re.findall(r"\[file://([^\]]+)\]", run(["recollq", "-n", str(limit * 4), " ".join(words)])))
+    return [{"path": x, "score": 3.0} for x in out.splitlines() if x and os.path.exists(x)]
+
+
+def boosts(con):
+    if con is None:
+        return {}
+    return {r[0]: r[1] for r in con.execute("SELECT path, COUNT(*) FROM finds GROUP BY path")}
+
+
+def search(args):
+    terms = [a for a in args if not a.startswith("--") and a not in opt_values(args)]
+    if not terms:
+        die("usage: files search <terms…> [--any] [--year YYYY] [--after …] [--before …] [--kind …] [--in PATH]", 2)
+    year = opt(args, "--year")
+    f = {"any": "--any" in args,
+         "after": parse_date(opt(args, "--after") or year),
+         "before": parse_date(opt(args, "--before") or year, end=True),
+         "kinds": set(filter(None, (opt(args, "--kind") or "").split(","))),
+         "in": [os.path.abspath(os.path.expanduser(x)) for x in opt_list(args, "--in")],
+         "year": year}
+    limit = int(opt(args, "--limit") or 25)
+    wanted = set(filter(None, (opt(args, "--backend") or "index,native,name").split(",")))
+    hits, notes = {}, []
+
+    def add(rows, source):
+        for r in rows:
+            h = hits.setdefault(r["path"], {"path": r["path"], "sources": [], "score": 0.0, "snippet": ""})
+            h["sources"].append(source)
+            h["score"] += r.get("score", 1.0)
+            for k in ("kind", "size", "mtime", "ctime"):
+                if r.get(k) is not None:
+                    h[k] = r[k]
+            if r.get("snippet") and not h["snippet"]:
+                h["snippet"] = r["snippet"]
+
+    if "index" in wanted:
+        rows, note = search_index(terms, f, limit)
+        add(rows, "index")
+        if note:
+            notes.append(note)
+    if "native" in wanted:
+        if backend_down("spotlight"):
+            notes.append("spotlight skipped: not answering at the last `files probe` (re-probe once it is fixed)")
+        else:
+            add(search_spotlight(terms, f, limit), "spotlight")
+        add(search_windows(terms, f, limit), "windows-search")
+    if "name" in wanted:
+        add(search_name(terms, f, limit), "name")
+
+    con = None
+    try:
+        con = open_db()
+    except Refused:
+        pass
+    seen_before = boosts(con)
+    out = []
+    for h in hits.values():
+        path = h["path"]
+        if f["in"] and not any(path.startswith(d) for d in f["in"]):
+            continue
+        if "kind" not in h:
+            h["ext"], h["kind"] = kind_of(os.path.basename(path))
+            try:
+                st = os.stat(path)
+                h["size"], h["mtime"] = st.st_size, st.st_mtime
+                h["ctime"] = getattr(st, "st_birthtime", st.st_ctime)
+            except OSError:
+                continue
+        if f["kinds"] and h["kind"] not in f["kinds"]:
+            continue
+        why = list(dict.fromkeys(h["sources"]))
+        if len(why) > 1:
+            h["score"] *= 1 + 0.5 * (len(why) - 1)  # agreement between backends
+        if f["after"] or f["before"]:
+            lo, hi = f["after"] or 0, f["before"] or 1e12
+            dated = [t for t in (h.get("ctime"), h.get("mtime")) if t]
+            if any(lo <= t < hi for t in dated):
+                h["score"] *= 2.0
+                why.append("date in range")
+            elif f["year"] and f["year"] in path:
+                h["score"] *= 1.8
+                why.append(f"{f['year']} in path")
+            elif f["year"] and f["year"] in h.get("snippet", ""):
+                h["score"] *= 1.5
+                why.append(f"{f['year']} in text")
+            else:
+                h["score"] *= 0.6  # files are often copied later: penalise, don't drop
+                why.append("date outside range")
+        if seen_before.get(path):
+            h["score"] *= 1 + 0.3 * seen_before[path]
+            why.append("found before")
+        h["why"] = why
+        for k in ("mtime", "ctime"):
+            if h.get(k):
+                h[k] = dt.datetime.fromtimestamp(h[k]).strftime("%Y-%m-%d")
+        h["score"] = round(h["score"], 2)
+        del h["sources"]
+        out.append(h)
+    out.sort(key=lambda h: -h["score"])
+    out = out[:limit]
+    if "--json" in args:
+        print(json.dumps({"terms": terms, "filters": {k: v for k, v in f.items() if k != "kinds"} | {"kinds": sorted(f["kinds"])},
+                          "notes": notes, "results": out}, indent=2, default=str))
+    else:
+        for n in notes:
+            print(f"note: {n}", file=sys.stderr)
+        for i, h in enumerate(out, 1):
+            print(f"{i:>2}. {h['score']:>7}  {h.get('kind', ''):<12} {h.get('ctime') or h.get('mtime') or '':<10}  {h['path']}")
+            if h.get("snippet"):
+                print(f"              {h['snippet'][:160]}")
+        if not out:
+            print("no results")
+    return 0
+
+
+# ----------------------------------------------------------------- inspect / remember / status
+
+def inspect(args):
+    if not args:
+        die("usage: files inspect <path> [--chars N] [--json]", 2)
+    path = os.path.abspath(os.path.expanduser(args[0]))
+    if not os.path.exists(path):
+        raise Refused(f"{path} does not exist")
+    st = os.stat(path)
+    ext, kind = kind_of(os.path.basename(path))
+    info = {"path": path, "kind": kind, "ext": ext, "size": st.st_size,
+            "modified": dt.datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+            "created": dt.datetime.fromtimestamp(getattr(st, "st_birthtime", st.st_ctime)).isoformat(timespec="seconds")}
+    if SYSTEM == "Darwin" and shutil.which("mdls"):
+        keys = ["kMDItemTitle", "kMDItemAuthors", "kMDItemContentCreationDate", "kMDItemWhereFroms",
+                "kMDItemKind", "kMDItemNumberOfPages", "kMDItemKeywords", "kMDItemSubject"]
+        md = run(["mdls"] + sum((["-name", k] for k in keys), []) + [path])
+        info["spotlight"] = {k.strip(): v.strip() for k, _, v in (l.partition("=") for l in md.splitlines())
+                             if v.strip() and v.strip() != "(null)"}
+    chars = int(opt(args, "--chars") or 2000)
+    text = extract_text(path, ext, chars) if os.path.isfile(path) else ""
+    info["text_preview"] = SPACE.sub(" ", text).strip()[:chars]
+    if not text and kind == "image" and "--ocr" in args and shutil.which("tesseract"):
+        text = run(["tesseract", path, "stdout"], timeout=60)
+        info["text_preview"] = SPACE.sub(" ", text).strip()[:chars]
+        info["ocr"] = True
+    if not text and kind in ("pdf", "image"):
+        info["note"] = ("no extractable text (a scan or an image?) — judge by name, folder, dates and metadata"
+                        + ("; images can be OCR'd with --ocr" if shutil.which("tesseract") else ""))
+    if "--json" in args:
+        print(json.dumps(info, indent=2))
+    else:
+        for k, v in info.items():
+            print(f"{k}: {v}")
+    return 0
+
+
+def remember(args):
+    query = opt(args, "--query")
+    paths = [a for a in args if not a.startswith("--") and a != query]
+    if not paths or not query:
+        die('usage: files remember <path> --query "what the person asked for"', 2)
+    con = open_db()
+    for path in paths:
+        con.execute("INSERT INTO finds (query, path, at) VALUES (?,?,?)", (query, os.path.abspath(path), time.time()))
+    con.commit()
+    print(f"remembered {len(paths)} find(s)")
+    return 0
+
+
+def status(args):
+    cfg = load_config()
+    b, extract = backends()
+    out = {"root": ROOT, "roots": cfg["roots"], "backends": sorted(b), "extractors": extract, "index": None}
+    if os.path.isfile(db_path()):
+        con = open_db()
+        n, t = con.execute("SELECT COUNT(*), SUM(has_text) FROM files").fetchone()
+        last = con.execute("SELECT finished, scanned, changed, removed FROM runs ORDER BY finished DESC LIMIT 1").fetchone()
+        kinds = dict(con.execute("SELECT kind, COUNT(*) FROM files GROUP BY kind ORDER BY 2 DESC").fetchall())
+        out["index"] = {"files": n, "with_text": t or 0, "by_kind": kinds,
+                        "size_mb": round(os.path.getsize(db_path()) / 1e6, 1),
+                        "last_run": dt.datetime.fromtimestamp(last[0]).isoformat(timespec="seconds") if last else None,
+                        "finds_remembered": con.execute("SELECT COUNT(*) FROM finds").fetchone()[0]}
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+# ----------------------------------------------------------------- move / trash / undo
+
+def log_path():
+    return os.path.join(brain_dir(), "moves.jsonl")
+
+
+def log_move(entry):
+    os.makedirs(brain_dir(), exist_ok=True)
+    with open(log_path(), "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def move(args):
+    pos = [a for a in args if not a.startswith("--")]
+    if len(pos) != 2:
+        die("usage: files move <src> <dst> [--yes]", 2)
+    into_dir = pos[1].endswith(("/", "\\"))  # "dst/" means a folder, even one that doesn't exist yet
+    src, dst = (os.path.abspath(os.path.expanduser(x)) for x in pos)
+    if not os.path.exists(src):
+        raise Refused(f"{src} does not exist")
+    if into_dir or os.path.isdir(dst):
+        dst = os.path.join(dst, os.path.basename(src))
+    if os.path.exists(dst):
+        raise Refused(f"{dst} already exists — pick another name; files never overwrites")
+    if "--yes" not in args:
+        print(f"would move\n  {src}\n→ {dst}\n(re-run with --yes once the person has approved)")
+        return 0
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.move(src, dst)
+    log_move({"op": "move", "from": src, "to": dst, "at": dt.datetime.now().isoformat(timespec="seconds")})
+    print(f"moved → {dst}")
+    return 0
+
+
+def trash(args):
+    pos = [a for a in args if not a.startswith("--")]
+    if len(pos) != 1:
+        die("usage: files trash <path> [--yes]", 2)
+    path = os.path.abspath(os.path.expanduser(pos[0]))
+    if not os.path.exists(path):
+        raise Refused(f"{path} does not exist")
+    if "--yes" not in args:
+        print(f"would send to the trash: {path}\n(re-run with --yes once the person has approved)")
+        return 0
+    if SYSTEM == "Darwin":
+        dst = os.path.join(HOME, ".Trash", os.path.basename(path))
+        if os.path.exists(dst):
+            dst += f" {int(time.time())}"
+        shutil.move(path, dst)
+    elif SYSTEM == "Linux" and shutil.which("gio"):
+        if subprocess.run(["gio", "trash", path]).returncode != 0:
+            die("gio trash failed")
+        dst = "trash:///"
+    elif SYSTEM == "Windows":
+        ps = ("Add-Type -AssemblyName Microsoft.VisualBasic;"
+              f"[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{path}','OnlyErrorDialogs','SendToRecycleBin')")
+        if subprocess.run(["powershell", "-NoProfile", "-Command", ps]).returncode != 0:
+            die("recycle bin move failed")
+        dst = "recycle-bin"
+    else:
+        raise Refused("no OS trash available here (Linux needs gio); files never deletes outright")
+    log_move({"op": "trash", "from": path, "to": dst, "at": dt.datetime.now().isoformat(timespec="seconds")})
+    print(f"in the trash: {path}")
+    return 0
+
+
+def undo(args):
+    if not os.path.isfile(log_path()):
+        raise Refused("nothing to undo")
+    lines = open(log_path(), encoding="utf-8").read().splitlines()
+    open_entries = [i for i, l in enumerate(lines) if not json.loads(l).get("undone")]
+    if not open_entries:
+        raise Refused("nothing to undo")
+    i = open_entries[-1]
+    e = json.loads(lines[i])
+    if e["op"] != "move" and not (e["op"] == "trash" and SYSTEM == "Darwin"):
+        raise Refused(f"last entry is a {e['op']} to {e['to']} — restore it from the OS trash by hand")
+    if os.path.exists(e["from"]):
+        raise Refused(f"{e['from']} exists again; not overwriting")
+    if "--yes" not in args:
+        print(f"would move back\n  {e['to']}\n→ {e['from']}\n(re-run with --yes)")
+        return 0
+    os.makedirs(os.path.dirname(e["from"]), exist_ok=True)
+    shutil.move(e["to"], e["from"])
+    e["undone"] = dt.datetime.now().isoformat(timespec="seconds")
+    lines[i] = json.dumps(e)
+    open(log_path(), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    print(f"restored → {e['from']}")
+    return 0
+
+
+# ----------------------------------------------------------------- args
+
+VALUED = ("--after", "--before", "--year", "--kind", "--in", "--limit", "--backend", "--root", "--max-files",
+          "--chars", "--query")
+
+
+def opt(args, name):
+    for i, a in enumerate(args):
+        if a == name and i + 1 < len(args):
+            return args[i + 1]
+    return None
+
+
+def opt_list(args, name):
+    return [args[i + 1] for i, a in enumerate(args) if a == name and i + 1 < len(args)]
+
+
+def opt_values(args):
+    return {args[i + 1] for i, a in enumerate(args) if a in VALUED and i + 1 < len(args)}
+
+
+def main(argv):
+    global ROOT
+    if argv[:1] == ["--root"] and len(argv) > 1:
+        ROOT, argv = os.path.abspath(argv[1]), argv[2:]
+    else:
+        ROOT = find_root(os.getcwd())
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    cmd, rest = argv[0], argv[1:]
+    verbs = {"probe": lambda a: probe("--write" in a), "index": index, "search": search, "find": search,
+             "inspect": inspect, "remember": remember, "status": status, "move": move, "trash": trash, "undo": undo}
+    if cmd not in verbs:
+        die(f"unknown command '{cmd}' — files --help", 2)
+    try:
+        return verbs[cmd](rest)
+    except Refused as e:
+        print(f"files: refused — {e}", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
