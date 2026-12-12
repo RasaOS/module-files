@@ -19,7 +19,7 @@ scattered files. Every change is proposed first and done only on approval.
 
 ## Process
 
-1. Use `find` to locate what's in scope, or list the folder the person names. Read `AREAS.md` for where things belong and how they're named.
+1. Use `search` to locate what's in scope, or list the folder the person names. Read `AREAS.md` for where things belong and how they're named.
 2. Propose a plan as a table: file, current place, proposed place or name, and the reason (the area or convention it follows). Flag duplicates (same name and size, or the same content) and leave choosing between them to the person.
 3. After approval, carry out each item with `.rasa/bin/files move <src> <dst> --yes`. A trailing `/` on `dst` means "into this folder". For removals, `.rasa/bin/files trash <path> --yes`.
 4. Report what was done. Mention `.rasa/bin/files undo` (last action) and that the full log is in `moves.jsonl`.

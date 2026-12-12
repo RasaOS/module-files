@@ -28,7 +28,7 @@ map in `.rasa/local/files/` and builds the `files` corpus (the index).
 4. **Write the map.** Fill `.rasa/local/files/AREAS.md` (one section per area: where it is, what's in it, naming conventions, the file kinds) and start `LEXICON.md` with any names they used (people, cases, clients, projects → folders).
 5. **Configure.** Edit `.rasa/local/files/config.json`: `roots` (the agreed folders and volumes), `excludes` (keep the defaults; add theirs), `max_text_kb` (64 is a good default; lower it for huge archives).
 6. **Build the index.** `.rasa/bin/files index --init`. Large homes take minutes (about 100 files a second with text extraction); later runs only pick up changes. Then `.rasa/bin/files status`, and report the counts by kind.
-7. **Check:** `.rasa/bin/rasa check` (the `files` corpus should now resolve). Try one real `find` with the person.
+7. **Check:** `.rasa/bin/rasa check` (the `files` corpus should now resolve). Try one real `search` with the person.
 
 ## What NOT to do
 
@@ -39,4 +39,4 @@ map in `.rasa/local/files/` and builds the `files` corpus (the index).
 ## Done when
 
 - `PLATFORM.md`, `VOLUMES.md`, `AREAS.md` and `config.json` exist and reflect what the person agreed.
-- `files status` shows an index, `rasa check` passes, and one test `find` works.
+- `files status` shows an index, `rasa check` passes, and one test `search` works.

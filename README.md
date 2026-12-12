@@ -9,7 +9,7 @@ files organised the way they work.
 
 > "There's a document about a medical review from 2006 I need."
 
-`find` turns that into terms and synonyms (`medical review`, `IME`,
+`search` turns that into terms and synonyms (`medical review`, `IME`,
 `physician review`, `chart review`…), a date window, and likely kinds and
 places. It searches the module's own index and the platform's search
 together, opens the best candidates to confirm them, and answers with ranked
@@ -22,7 +22,7 @@ results, the evidence for each, and a list of what it searched.
 | Platform | `.rasa/local/files/PLATFORM.md` | `files probe --write`: OS, search backends, text extractors |
 | Volumes | `.rasa/local/files/VOLUMES.md` | `files probe --write` |
 | Kinds of work | `.rasa/local/files/AREAS.md` | `files-setup`, from the folders and the person |
-| The person's words | `.rasa/local/files/LEXICON.md` | `find` offers additions as it learns |
+| The person's words | `.rasa/local/files/LEXICON.md` | `search` offers additions as it learns |
 | Every file | corpus `files` (`.rasa/local/corpora/files/data/index.db`, gitignored) | `files index`: metadata + extracted text, FTS5 |
 | What was found before | the same index (`finds`) | `files remember`: past finds rank higher |
 
@@ -30,7 +30,7 @@ results, the evidence for each, and a list of what it searched.
 
 | Skill | What it does |
 |---|---|
-| `find` | Deep research for a file from a description; ranked results with evidence. |
+| `search` | Deep research for a file from a description; ranked results with evidence. |
 | `files-setup` | First run: platform, volumes, areas, what to index, first index. |
 | `files-index` | Refresh, add a drive, rebuild. |
 | `files-manage` | Organise on approval; logged and undoable; trash, never delete. |

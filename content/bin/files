@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """files — the deterministic half of rasa.module.files. Installed at .rasa/bin/files.
 
-The `find` skill does the thinking (what the person means, which words and
+The `search` skill does the thinking (what the person means, which words and
 dates to try, which candidates really match). This script does the parts with
 one right answer: learning the host, keeping the index, asking the platform's
 own search (Spotlight, Windows Search, locate, Tracker, Baloo, Recoll,

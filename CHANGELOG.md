@@ -4,7 +4,7 @@
 
 First release: a host file-manager mini brain.
 
-- **Skills:** `find` (deep research for a file from a description), `files-setup`, `files-index`, `files-manage`.
+- **Skills:** `search` (deep research for a file from a description), `files-setup`, `files-index`, `files-manage`.
 - **Tool** `.rasa/bin/files` (Python standard library):
   - `probe`: OS, volumes, backends with live health, extractors.
   - `index`: incremental; FTS5 over names, folders and extracted text; macOS bundles counted as one item.
@@ -22,4 +22,5 @@ First release: a host file-manager mini brain.
   - `dst/` onto a missing folder produced a file.
   - `remember` wrote swapped columns.
   - A broad Spotlight probe hung; the check is now a trivial query with a 10 s limit.
+- The core skill is `search`, not `find`: `rasa.domain.writer` already ships `/find`, and two Elements must not ship the same skill name.
 - Not tested yet: Windows and Linux backends (the code paths exist; first users there should report).

@@ -1,9 +1,9 @@
 ---
-name: find
+name: search
 description: Find a file on this computer from a plain description, like Spotlight with research behind it — "the medical review from 2006", "that contract with the blue logo", "the drone footage from the lake". Turns the request into terms, synonyms, dates and kinds, searches the index and the platform's own search (Spotlight, Windows Search, locate, Tracker, Baloo, Everything), opens the best candidates to confirm, and returns ranked results with the evidence for each.
 ---
 
-# find
+# search
 
 The core skill of `rasa.module.files`. The person describes a file the way they
 remember it; you do the research a good assistant would, and come back with

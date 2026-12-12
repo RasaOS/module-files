@@ -1,6 +1,6 @@
 # Areas — where each kind of work lives on this computer
 
-*(Project-owned. The `files-setup` skill fills this with the person; `find`
+*(Project-owned. The `files-setup` skill fills this with the person; `search`
 reads it first. One section per area. Keep it short and true.)*
 
 <!-- Example (delete once real areas are written):

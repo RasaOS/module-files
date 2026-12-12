@@ -1,6 +1,6 @@
 # Lexicon — the person's words → this computer
 
-*(Project-owned. One line per term. `find` translates requests through it.
+*(Project-owned. One line per term. `search` translates requests through it.
 Add only what the person confirms.)*
 
 <!-- Example:
